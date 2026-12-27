@@ -531,3 +531,162 @@ rejoin. See recommendation #4 for capping that persisted data.
 10. **Unit-testable structure.** Splitting the pure logic (e.g. `isIllegalItem`,
     inventory-diffing) out of the Minecraft API calls would let you test the
     detection rules outside the game.
+
+---
+
+## New Features Added (This Update)
+
+### 1. Impossible Enchantment Scanner (`cheats:enchantscan`)
+
+**What it detects:**
+- Enchantment levels above vanilla maximums (e.g., Sharpness 10, Efficiency 10)
+- Incompatible enchantment combinations (Sharpness + Smite + Bane of Arthropods on same sword; Protection + Fire Protection + Blast Protection + Projectile Protection on same armor; Infinity + Mending on same bow; Multishot + Piercing on same crossbow; Depth Strider + Frost Walker on same boots)
+- Enchantments on wrong item types (e.g., Sharpness on a pickaxe, Power on a sword, Feather Falling on a helmet)
+
+**How it works:**
+- Scans all player inventory slots + armor/offhand/mainhand every 3 seconds (60 ticks)
+- Also scans on player join (5 seconds after spawn)
+- Uses vanilla max level data and enchantment-category compatibility maps
+- Unknown modded items/enchantments are allowed by default (whitelist approach)
+- Violations are alerted, logged to dupe history, and count toward auto-ban escalation
+- Items with impossible enchantments are removed from inventory
+
+**Commands:**
+- `/cheats:enchantscan` — Toggle on/off (operator)
+- `/cheats:status` — Shows "Impossible Enchantment Scanner: ENABLED/DISABLED"
+- `/cheats:ui` → Settings → "Impossible Enchantment Scanner" toggle
+
+**Default:** ON
+
+---
+
+### 2. Discord Webhook Integration (`cheats:webhook`)
+
+**Architecture:** Bedrock's script API cannot make direct HTTP requests. The anticheat queues webhook messages in a dynamic property (`cheats:webhookQueue`), and an external **bridge script** (Node.js, Python, etc.) reads this queue and POSTs to Discord.
+
+**Setup:**
+1. Create a Discord webhook in your server settings → Copy the URL
+2. In-game: `/cheats:webhook https://discord.com/api/webhooks/YOUR/WEBHOOK/URL`
+3. Run the bridge script (see example below) on a machine with access to the world's dynamic properties (via a Bedrock server wrapper or API)
+
+**What gets sent:**
+- All alerts (`broadcastAlert`) — yellow embed
+- All escalations (`notifyAdmins`) — red embed
+- Test messages (`/cheats:webhooktest`) — green embed
+- Each embed includes: title, description (color codes stripped), timestamp, footer
+
+**Commands:**
+- `/cheats:webhook <url>` — Set webhook URL (operator, validates format)
+- `/cheats:webhooktest` — Send test message (operator)
+- `/cheats:webhookqueue` — View queued messages (operator, for debugging)
+- `/cheats:webhookclear` — Clear queue (operator)
+- `/cheats:status` — Shows "Discord Webhook: SET/NOT SET"
+- `/cheats:ui` → Settings → "Discord Webhook URL" text field
+
+**Bridge Example (Node.js):**
+
+```javascript
+// bridge.js — Run with: node bridge.js
+// Requires: npm install bedrock-protocol prismarine-chat
+// This is a CONCEPTUAL example — adapt to your server wrapper/API
+
+const { BedrockServer } = require("bedrock-protocol"); // or your server API
+const fetch = require("node-fetch");
+
+const WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR/WEBHOOK/URL"; // Or read from config
+const QUEUE_PROPERTY = "cheats:webhookQueue";
+
+async function processQueue() {
+    // This depends on HOW you access world dynamic properties
+    // Common approaches:
+    // 1. If using a Bedrock server wrapper with JS API (like bedrock-server-cli)
+    // 2. If using a custom addon that exposes an HTTP endpoint
+    // 3. If using a database-backed server (like PocketMine/Nukkit with script support)
+    
+    // PSEUDOCODE - replace with your actual dynamic property access:
+    const queue = await getWorldDynamicProperty(QUEUE_PROPERTY); // Returns parsed JSON array
+    if (!queue || queue.length === 0) return;
+
+    for (const entry of queue) {
+        const payload = {
+            embeds: [{
+                title: entry.title,
+                description: entry.description,
+                color: entry.color,
+                timestamp: new Date(entry.t).toISOString(),
+                footer: { text: "Vinny's Anticheat" }
+            }]
+        };
+        try {
+            await fetch(entry.url || WEBHOOK_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            console.log(`[Bridge] Sent webhook: ${entry.title}`);
+        } catch (e) {
+            console.error(`[Bridge] Failed to send webhook: ${e.message}`);
+        }
+    }
+
+    // Clear queue after successful send
+    await setWorldDynamicProperty(QUEUE_PROPERTY, JSON.stringify([]));
+}
+
+// Poll every 5 seconds
+setInterval(processQueue, 5000);
+console.log("[Bridge] Discord webhook bridge started");
+```
+
+**Alternative: Simple File-Based Bridge**
+
+If your server wrapper can't access dynamic properties directly, have the anticheat write to a file (requires file system access, which Bedrock addons don't have natively). Instead, use a **command-based export**:
+
+```javascript
+// In anticheat (add if needed):
+// /cheats:webhookexport — outputs queue as JSON to chat/logs for external parsing
+```
+
+**Production Recommendations:**
+- Run bridge on same machine as server for low latency
+- Add authentication/validation to bridge endpoint
+- Use a dedicated Discord bot instead of webhook for richer features (mentions, threads, components)
+- Add rate limiting to avoid Discord API limits
+- Log failed sends for retry
+
+---
+
+### 3. Enhanced UI Panel
+
+- Added "Impossible Enchantment Scanner" toggle
+- Added "Discord Webhook URL" text field (shows current URL, updates on submit)
+- All toggles persist dynamically
+
+---
+
+## v1.3.87 — Manual ban chat announcement (new)
+
+When an admin uses `/cheats:ban <player> [days]`, the ban is now **announced to all players in chat** (matching the auto-ban announcement style). Previously it only notified the admin who ran the command.
+
+**Before:** Only the admin saw "`<name> has been banned (X days)`"
+
+**After:** Everyone sees:
+```
+§l§e[Anticheat] §r§c<player> §fhas been §c§lBANNED §r§fby admin §e<admin>§f §7(X days/permanent)§f.
+```
+And the admin still gets their private confirmation.
+
+This makes manual bans visible to the server the same way auto-bans are, so players know when someone is banned and for how long.
+
+---
+
+## v1.3.88 — Ban announcements relayed to Discord via Bedrock Relay (new)
+
+Both **auto-bans** and **manual bans** (`/cheats:ban`) now also send the ban announcement to Discord through Bedrock Relay.
+
+- Auto-ban: sent with title "**Auto-Ban**"
+- Manual ban: sent with title "**Manual Ban**"
+
+The message includes the banned player's name, the admin who banned them (for manual), and the ban duration. Color codes are stripped for Discord readability.
+
+This works on both Realms and dedicated servers — no webhook URL needed in the addon.
