@@ -179,12 +179,33 @@ function broadcastAlert(message) {
     } else {
         world.sendMessage(full);
     }
+    sendWebhook(full, "Anticheat Alert", 0xffaa00);
 }
 
 // Escalation / severe notices always go to admins regardless of the alert mode.
 function notifyAdmins(message) {
     const full = `§l§e[Anticheat] §c§lESCALATION: §f${message}`;
     for (const p of world.getPlayers()) { if (p.hasTag("admin")) p.sendMessage(full); }
+    sendWebhook(full, "Anticheat Escalation", 0xff0000);
+}
+
+// Send a message to Discord via Bedrock Relay script event
+// Bedrock Relay listens for "discord:message" with format: { message: "..." }
+// Works on Realms and dedicated servers — no webhook URL needed in the addon.
+function sendWebhook(message, title = "Vinny's Anticheat") {
+    try {
+        // Strip Minecraft color codes for Discord
+        const cleanMessage = message.replace(/§[0-9a-fklmnor]/gi, "");
+        // Format that Bedrock Relay expects (tested with /scriptevent on Realms)
+        const payload = {
+            message: `**${title}**\n${cleanMessage}`
+        };
+
+        // Emit script event for Bedrock Relay (real-time, no polling)
+        system.sendScriptEvent("discord:message", JSON.stringify(payload));
+    } catch (e) {
+        console.warn(`[Anticheat] Failed to send Bedrock Relay event: ${e}`);
+    }
 }
 
 // --- SETTINGS ---
@@ -193,11 +214,9 @@ const INVENTORY_SYNC_PROPERTY = "cheats:inventorySync";
 const INVENTORY_SYNC_REMOVE_PROPERTY = "cheats:inventorySyncRemove";
 const ILLEGAL_ITEMS_PROPERTY = "cheats:illegalItems";
 const BANNED_BLOCKS_PROPERTY = "cheats:bannedBlocks";
-const BEDROCK_PROTECTION_PROPERTY = "cheats:bedrockProtection";
-const MINECART_PROTECTION_PROPERTY = "cheats:minecartProtection";
 const PISTON_PROTECTION_PROPERTY = "cheats:pistonProtection";
 const PORTAL_PROTECTION_PROPERTY = "cheats:portalProtection";
-const ALLOW_TNT_DUPE_PROPERTY = "cheats:allowTntDupe";
+const ENCHANTMENT_SCAN_PROPERTY = "cheats:enchantmentScan";
 const ADMIN_ONLY_ALERTS_PROPERTY = "cheats:adminOnlyAlerts";
 const ESCALATION_THRESHOLD_PROPERTY = "cheats:escalationThreshold"; // legacy (kept for migration)
 const ESCALATION_KICK_PROPERTY = "cheats:escalationKick";           // legacy
@@ -223,20 +242,12 @@ function getIllegalItemsSetting() { return world.getDynamicProperty(ILLEGAL_ITEM
 function setIllegalItemsSetting(v) { world.setDynamicProperty(ILLEGAL_ITEMS_PROPERTY, v); }
 function getBannedBlocksSetting() { return world.getDynamicProperty(BANNED_BLOCKS_PROPERTY) ?? true; }
 function setBannedBlocksSetting(v) { world.setDynamicProperty(BANNED_BLOCKS_PROPERTY, v); }
-function getBedrockProtectionSetting() { return world.getDynamicProperty(BEDROCK_PROTECTION_PROPERTY) ?? true; }
-function setBedrockProtectionSetting(v) { world.setDynamicProperty(BEDROCK_PROTECTION_PROPERTY, v); }
-function getMinecartProtectionSetting() { return world.getDynamicProperty(MINECART_PROTECTION_PROPERTY) ?? true; }
-function setMinecartProtectionSetting(v) { world.setDynamicProperty(MINECART_PROTECTION_PROPERTY, v); }
 function getPistonProtectionSetting() { return world.getDynamicProperty(PISTON_PROTECTION_PROPERTY) ?? true; }
 function setPistonProtectionSetting(v) { world.setDynamicProperty(PISTON_PROTECTION_PROPERTY, v); }
 function getPortalProtectionSetting() { return world.getDynamicProperty(PORTAL_PROTECTION_PROPERTY) ?? true; }
 function setPortalProtectionSetting(v) { world.setDynamicProperty(PORTAL_PROTECTION_PROPERTY, v); }
-// Allow TNT duping. OFF (default): TNT is inside the normal dupe protections, so
-// TNT dupers are stopped and duped TNT is removed like any other duped item.
-// ON: TNT is exempt from every dupe protection and TNT duping works normally.
-// (Same idea as Paper's allow-piston-duplication, which also defaults to off.)
-function getAllowTntDupeSetting() { return world.getDynamicProperty(ALLOW_TNT_DUPE_PROPERTY) ?? false; }
-function setAllowTntDupeSetting(v) { world.setDynamicProperty(ALLOW_TNT_DUPE_PROPERTY, v); }
+function getEnchantmentScanSetting() { return world.getDynamicProperty(ENCHANTMENT_SCAN_PROPERTY) ?? true; }
+function setEnchantmentScanSetting(v) { world.setDynamicProperty(ENCHANTMENT_SCAN_PROPERTY, v); }
 function getAdminOnlyAlerts() { return world.getDynamicProperty(ADMIN_ONLY_ALERTS_PROPERTY) ?? false; }
 function setAdminOnlyAlerts(v) { world.setDynamicProperty(ADMIN_ONLY_ALERTS_PROPERTY, v); }
 // Auto-ban: when on, each confident dupe incident bans the player at the next
@@ -369,7 +380,9 @@ function checkAutoBan(player) {
     recordRecentBan(player.name, label, null);
     // Public announcement (visible even if the kick can't fire, e.g. the world
     // owner on a single-player/LAN host, who cannot be kicked).
-    world.sendMessage(`§l§e[Anticheat] §r§c${player.name} §fhas been §c§lBANNED §r§ffor repeat duping §7(${label})§f. Told you not to do it again.`);
+    const banMsg = `§l§e[Anticheat] §r§c${player.name} §fhas been §c§lBANNED §r§ffor repeat duping §7(${label})§f. Told you not to do it again.`;
+    world.sendMessage(banMsg);
+    sendWebhook(banMsg, "Auto-Ban");
     // Delay the kick a moment so any item removals made by this same detection
     // are persisted to the player's data first — otherwise they can rejoin still
     // holding the item and be banned again immediately.
@@ -416,13 +429,13 @@ system.beforeEvents.startup.subscribe((init) => {
                 msg += `  §f/cheats:invremove §7- Toggle Inv Sync item removal (off = alert only)\n`;
                 msg += `  §f/cheats:illegalitems §7- Toggle Illegal Item Detection\n`;
                 msg += `  §f/cheats:bannedblocks §7- Toggle Banned Block Detection\n`;
-                msg += `  §f/cheats:bedrock §7- Toggle Bedrock Break Protection\n`;
-                msg += `  §f/cheats:minecart §7- Toggle Minecart Chest Dupe Detection\n`;
                 msg += `  §f/cheats:piston §7- Toggle Piston Dupe Protection\n`;
-                msg += `  §f/cheats:tnt §7- Toggle allowing TNT duping (default: not allowed)\n`;
                 msg += `  §f/cheats:portal §7- Toggle Nether Portal Dupe Protection\n`;
+                msg += `  §f/cheats:enchantscan §7- Toggle Impossible Enchantment Scanner\n`;
                 msg += `  §f/cheats:alerts §7- Toggle Admin-Only Alerts\n`;
                 msg += `  §f/cheats:autoban §7- Toggle auto-banning repeat dupers\n`;
+                msg += `\n§aDiscord (Bedrock Relay):§r\n`;
+                msg += `  §f/cheats:relaytest §7- Send test message to Discord via Bedrock Relay\n`;
                 msg += `\n§aInfo:§r\n`;
                 msg += `  §f/cheats:ui §7- Open the control panel (operators)\n`;
                 msg += `  §f/cheats:status §7- View all toggle states\n`;
@@ -464,14 +477,13 @@ system.beforeEvents.startup.subscribe((init) => {
                     `  Inventory Sync: ${getInventorySyncSetting() ? `§aENABLED §7(${getInventorySyncRemoveSetting() ? "removes items" : "alert only"})` : "§cDISABLED"}§r\n` +
                     `  Illegal Item Detection: ${getIllegalItemsSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
                     `  Banned Block Detection: ${getBannedBlocksSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
-                    `  Bedrock Break Protection: ${getBedrockProtectionSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
-                    `  Minecart Chest Dupe Detection: ${getMinecartProtectionSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
                     `  Piston Dupe Protection: ${getPistonProtectionSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
-                    `  TNT Duping: ${getAllowTntDupeSetting() ? "§eALLOWED" : "§aNOT ALLOWED"}§r\n` +
                     `  Nether Portal Dupe Protection: ${getPortalProtectionSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
+                    `  Impossible Enchantment Scanner: ${getEnchantmentScanSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
                     `  Admin-Only Alerts: ${getAdminOnlyAlerts() ? "§aENABLED" : "§cDISABLED"}§r\n` +
                     `  Auto-Ban Repeat Dupers: ${getAutoBanSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
-                    (getAutoBanSetting() ? `  §7Ban tiers (per offense): ${banTiersSummary()}§r\n` : "")
+                    (getAutoBanSetting() ? `  §7Ban tiers (per offense): ${banTiersSummary()}§r\n` : "") +
+                    `  Discord: §7alerts sent as script event §fdiscord:message §7(needs Bedrock Relay installed)`
                 );
             });
             return { status: 0 };
@@ -529,26 +541,6 @@ system.beforeEvents.startup.subscribe((init) => {
     );
 
     registry.registerCommand(
-        { name: "cheats:bedrock", description: "Toggle Bedrock Break Protection", permissionLevel: CommandPermissionLevel.GameDirectors },
-        (origin) => {
-            const player = origin.sourceEntity;
-            if (!player || player.typeId !== "minecraft:player") return { status: 0 };
-            system.run(() => { const v = !getBedrockProtectionSetting(); setBedrockProtectionSetting(v); player.sendMessage(`§e[Anticheat]§r Bedrock Break Protection: ${v ? "§aENABLED" : "§cDISABLED"}`); });
-            return { status: 0 };
-        }
-    );
-
-    registry.registerCommand(
-        { name: "cheats:minecart", description: "Toggle Minecart Chest Dupe Detection", permissionLevel: CommandPermissionLevel.GameDirectors },
-        (origin) => {
-            const player = origin.sourceEntity;
-            if (!player || player.typeId !== "minecraft:player") return { status: 0 };
-            system.run(() => { const v = !getMinecartProtectionSetting(); setMinecartProtectionSetting(v); player.sendMessage(`§e[Anticheat]§r Minecart Dupe Detection: ${v ? "§aENABLED" : "§cDISABLED"}`); });
-            return { status: 0 };
-        }
-    );
-
-    registry.registerCommand(
         { name: "cheats:piston", description: "Toggle Piston Dupe Protection", permissionLevel: CommandPermissionLevel.GameDirectors },
         (origin) => {
             const player = origin.sourceEntity;
@@ -559,21 +551,34 @@ system.beforeEvents.startup.subscribe((init) => {
     );
 
     registry.registerCommand(
-        { name: "cheats:tnt", description: "Toggle allowing TNT duping (default: not allowed)", permissionLevel: CommandPermissionLevel.GameDirectors },
-        (origin) => {
-            const player = origin.sourceEntity;
-            if (!player || player.typeId !== "minecraft:player") return { status: 0 };
-            system.run(() => { const v = !getAllowTntDupeSetting(); setAllowTntDupeSetting(v); player.sendMessage(`§e[Anticheat]§r TNT Duping: ${v ? "§eALLOWED" : "§aNOT ALLOWED §7(duped TNT is removed)"}`); });
-            return { status: 0 };
-        }
-    );
-
-    registry.registerCommand(
         { name: "cheats:portal", description: "Toggle Nether Portal Dupe Protection", permissionLevel: CommandPermissionLevel.GameDirectors },
         (origin) => {
             const player = origin.sourceEntity;
             if (!player || player.typeId !== "minecraft:player") return { status: 0 };
             system.run(() => { const v = !getPortalProtectionSetting(); setPortalProtectionSetting(v); player.sendMessage(`§e[Anticheat]§r Nether Portal Dupe Protection: ${v ? "§aENABLED" : "§cDISABLED"}`); });
+            return { status: 0 };
+        }
+    );
+
+    registry.registerCommand(
+        { name: "cheats:enchantscan", description: "Toggle Impossible Enchantment Scanner", permissionLevel: CommandPermissionLevel.GameDirectors },
+        (origin) => {
+            const player = origin.sourceEntity;
+            if (!player || player.typeId !== "minecraft:player") return { status: 0 };
+            system.run(() => { const v = !getEnchantmentScanSetting(); setEnchantmentScanSetting(v); player.sendMessage(`§e[Anticheat]§r Impossible Enchantment Scanner: ${v ? "§aENABLED" : "§cDISABLED"}`); });
+            return { status: 0 };
+        }
+    );
+
+    registry.registerCommand(
+        { name: "cheats:relaytest", description: "Send test message via Bedrock Relay to Discord", permissionLevel: CommandPermissionLevel.GameDirectors },
+        (origin) => {
+            const player = origin.sourceEntity;
+            if (!player || player.typeId !== "minecraft:player") return { status: 0 };
+            system.run(() => {
+                sendWebhook("§e[Anticheat]§r Test message from Vinny's Anticheat!", "Bedrock Relay Test");
+                player.sendMessage("§e[Anticheat]§r Test message sent via Bedrock Relay.");
+            });
             return { status: 0 };
         }
     );
@@ -814,6 +819,10 @@ system.beforeEvents.startup.subscribe((init) => {
                 addBan(name, until);
                 recordRecentBan(name, label, player.name);
                 if (target) kickPlayer(target, `Anticheat: you are banned (${label})`);
+                // Public announcement to chat (like auto-ban does)
+                const banMsg = `§l§e[Anticheat] §r§c${name} §fhas been §c§lBANNED §r§fby admin §e${player.name}§f §7(${label})§f.`;
+                world.sendMessage(banMsg);
+                sendWebhook(banMsg, "Manual Ban");
                 player.sendMessage(`§e[Anticheat]§r §c${name}§r has been §cbanned §f(${label})§r${target ? " and kicked" : " (will be kicked on join)"}.`);
             });
             return { status: 0 };
@@ -1018,11 +1027,9 @@ async function openTogglesMenu(player) {
         .toggle("Inv Sync: Remove Items (off = alert only)", { defaultValue: getInventorySyncRemoveSetting() })
         .toggle("Illegal Item Detection", { defaultValue: getIllegalItemsSetting() })
         .toggle("Banned Block Detection", { defaultValue: getBannedBlocksSetting() })
-        .toggle("Bedrock Break Protection", { defaultValue: getBedrockProtectionSetting() })
-        .toggle("Minecart Chest Dupe Detection", { defaultValue: getMinecartProtectionSetting() })
         .toggle("Piston Dupe Protection", { defaultValue: getPistonProtectionSetting() })
-        .toggle("Allow TNT Duping (off = duped TNT removed)", { defaultValue: getAllowTntDupeSetting() })
         .toggle("Nether Portal Dupe Protection", { defaultValue: getPortalProtectionSetting() })
+        .toggle("Impossible Enchantment Scanner", { defaultValue: getEnchantmentScanSetting() })
         .toggle("Admin-Only Alerts", { defaultValue: getAdminOnlyAlerts() })
         .toggle("Auto-ban repeat dupers (uses ban tiers)", { defaultValue: getAutoBanSetting() });
     const res = await showForm(player, form);
@@ -1033,13 +1040,11 @@ async function openTogglesMenu(player) {
     setInventorySyncRemoveSetting(!!v[2]);
     setIllegalItemsSetting(!!v[3]);
     setBannedBlocksSetting(!!v[4]);
-    setBedrockProtectionSetting(!!v[5]);
-    setMinecartProtectionSetting(!!v[6]);
-    setPistonProtectionSetting(!!v[7]);
-    setAllowTntDupeSetting(!!v[8]);
-    setPortalProtectionSetting(!!v[9]);
-    setAdminOnlyAlerts(!!v[10]);
-    setAutoBanSetting(!!v[11]);
+    setPistonProtectionSetting(!!v[5]);
+    setPortalProtectionSetting(!!v[6]);
+    setEnchantmentScanSetting(!!v[7]);
+    setAdminOnlyAlerts(!!v[8]);
+    setAutoBanSetting(!!v[9]);
     player.sendMessage("§e[Anticheat]§r Settings updated.");
 }
 
@@ -1674,6 +1679,335 @@ function isIllegalItem(item) {
     return ILLEGAL_ITEMS.has(item.typeId) || item.typeId.includes("_spawn_egg");
 }
 
+// --- ENCHANTMENT VALIDATION DATA ---
+// Vanilla max enchantment levels (Java/Bedrock parity for survival-obtainable)
+const MAX_ENCHANTMENT_LEVELS = {
+    // Weapon enchantments
+    "minecraft:sharpness": 5,
+    "minecraft:smite": 5,
+    "minecraft:bane_of_arthropods": 5,
+    "minecraft:knockback": 2,
+    "minecraft:fire_aspect": 2,
+    "minecraft:looting": 3,
+    "minecraft:sweeping_edge": 3,
+    // Bow/Crossbow
+    "minecraft:power": 5,
+    "minecraft:punch": 2,
+    "minecraft:flame": 1,
+    "minecraft:infinity": 1,
+    "minecraft:multishot": 1,
+    "minecraft:quick_charge": 3,
+    "minecraft:piercing": 4,
+    // Tool enchantments
+    "minecraft:efficiency": 5,
+    "minecraft:silk_touch": 1,
+    "minecraft:unbreaking": 3,
+    "minecraft:fortune": 3,
+    "minecraft:mending": 1,
+    // Armor enchantments
+    "minecraft:protection": 4,
+    "minecraft:fire_protection": 4,
+    "minecraft:blast_protection": 4,
+    "minecraft:projectile_protection": 4,
+    "minecraft:feather_falling": 4,
+    "minecraft:respiration": 3,
+    "minecraft:aqua_affinity": 1,
+    "minecraft:thorns": 3,
+    "minecraft:depth_strider": 3,
+    "minecraft:frost_walker": 2,
+    "minecraft:binding": 1,
+    "minecraft:vanishing": 1,
+    // Trident
+    "minecraft:impaling": 5,
+    "minecraft:riptide": 3,
+    "minecraft:loyalty": 3,
+    "minecraft:channeling": 1,
+    // Fishing rod
+    "minecraft:lure": 3,
+    "minecraft:luck_of_the_sea": 3,
+    // Crossbow/Other
+    "minecraft:swift_sneak": 3,
+    "minecraft:soul_speed": 3,
+    // Mace
+    "minecraft:density": 5,
+    "minecraft:breach": 4,
+    "minecraft:wind_burst": 3,
+};
+
+// Incompatible enchantment groups (only one from each group allowed per item)
+const INCOMPATIBLE_ENCHANTMENT_GROUPS = [
+    ["minecraft:sharpness", "minecraft:smite", "minecraft:bane_of_arthropods"],
+    ["minecraft:protection", "minecraft:fire_protection", "minecraft:blast_protection", "minecraft:projectile_protection"],
+    ["minecraft:depth_strider", "minecraft:frost_walker"],
+    ["minecraft:infinity", "minecraft:mending"],
+    ["minecraft:multishot", "minecraft:piercing"],
+    ["minecraft:silk_touch", "minecraft:fortune"],
+    ["minecraft:riptide", "minecraft:loyalty"],
+    ["minecraft:riptide", "minecraft:channeling"],
+];
+
+// Valid item types for each enchantment category (simplified check)
+// We check by item type suffix/prefix to allow modded items
+const ENCHANTMENT_CATEGORIES = {
+    // Weapons (swords, axes)
+    sword: ["minecraft:sword", "minecraft:axe"],
+    // Bows
+    bow: ["minecraft:bow"],
+    // Crossbows
+    crossbow: ["minecraft:crossbow"],
+    // Tools (pickaxe, shovel, axe, hoe, shears)
+    tool: ["minecraft:pickaxe", "minecraft:shovel", "minecraft:axe", "minecraft:hoe", "minecraft:shears"],
+    // Armor
+    helmet: ["minecraft:helmet", "minecraft:turtle_helmet"],
+    chestplate: ["minecraft:chestplate"],
+    leggings: ["minecraft:leggings"],
+    boots: ["minecraft:boots"],
+    // Trident
+    trident: ["minecraft:trident"],
+    // Fishing rod
+    fishing_rod: ["minecraft:fishing_rod"],
+    // Elytra
+    elytra: ["minecraft:elytra"],
+    // Shield
+    shield: ["minecraft:shield"],
+};
+
+// Map enchantment -> allowed categories
+const ENCHANTMENT_ALLOWED_CATEGORIES = {
+    "minecraft:sharpness": ["sword", "axe"],
+    "minecraft:smite": ["sword", "axe"],
+    "minecraft:bane_of_arthropods": ["sword", "axe"],
+    "minecraft:knockback": ["sword"],
+    "minecraft:fire_aspect": ["sword"],
+    "minecraft:looting": ["sword"],
+    "minecraft:sweeping_edge": ["sword"],
+    "minecraft:power": ["bow"],
+    "minecraft:punch": ["bow"],
+    "minecraft:flame": ["bow"],
+    "minecraft:infinity": ["bow"],
+    "minecraft:multishot": ["crossbow"],
+    "minecraft:quick_charge": ["crossbow"],
+    "minecraft:piercing": ["crossbow"],
+    "minecraft:efficiency": ["tool"],
+    "minecraft:silk_touch": ["tool"],
+    "minecraft:unbreaking": ["tool", "sword", "bow", "crossbow", "helmet", "chestplate", "leggings", "boots", "trident", "fishing_rod", "elytra", "shield"],
+    "minecraft:fortune": ["tool"],
+    "minecraft:mending": ["tool", "sword", "bow", "crossbow", "helmet", "chestplate", "leggings", "boots", "trident", "fishing_rod", "elytra", "shield"],
+    "minecraft:protection": ["helmet", "chestplate", "leggings", "boots"],
+    "minecraft:fire_protection": ["helmet", "chestplate", "leggings", "boots"],
+    "minecraft:blast_protection": ["helmet", "chestplate", "leggings", "boots"],
+    "minecraft:projectile_protection": ["helmet", "chestplate", "leggings", "boots"],
+    "minecraft:feather_falling": ["boots"],
+    "minecraft:respiration": ["helmet"],
+    "minecraft:aqua_affinity": ["helmet"],
+    "minecraft:thorns": ["helmet", "chestplate", "leggings", "boots"],
+    "minecraft:depth_strider": ["boots"],
+    "minecraft:frost_walker": ["boots"],
+    "minecraft:binding": ["helmet", "chestplate", "leggings", "boots", "elytra", "shield"],
+    "minecraft:vanishing": ["tool", "sword", "bow", "crossbow", "helmet", "chestplate", "leggings", "boots", "trident", "fishing_rod", "elytra", "shield"],
+    "minecraft:impaling": ["trident"],
+    "minecraft:riptide": ["trident"],
+    "minecraft:loyalty": ["trident"],
+    "minecraft:channeling": ["trident"],
+    "minecraft:lure": ["fishing_rod"],
+    "minecraft:luck_of_the_sea": ["fishing_rod"],
+    "minecraft:swift_sneak": ["leggings"],
+};
+
+// Determine item category from typeId
+function getItemCategory(typeId) {
+    const base = typeId.replace("minecraft:", "");
+    // Swords
+    if (base.endsWith("_sword")) return "sword";
+    // Axes (both tool and weapon)
+    if (base.endsWith("_axe")) return "axe"; // axes take tool enchants plus sharpness/smite/bane
+    // Pickaxes
+    if (base.endsWith("_pickaxe")) return "tool";
+    // Shovels
+    if (base.endsWith("_shovel")) return "tool";
+    // Hoes
+    if (base.endsWith("_hoe")) return "tool";
+    // Shears
+    if (base === "shears") return "tool";
+    // Bows
+    if (base === "bow") return "bow";
+    // Crossbows
+    if (base === "crossbow") return "crossbow";
+    // Tridents
+    if (base === "trident") return "trident";
+    // Fishing rods
+    if (base === "fishing_rod") return "fishing_rod";
+    // Helmets
+    if (base.endsWith("_helmet") || base === "turtle_helmet") return "helmet";
+    // Chestplates
+    if (base.endsWith("_chestplate")) return "chestplate";
+    // Leggings
+    if (base.endsWith("_leggings")) return "leggings";
+    // Boots
+    if (base.endsWith("_boots")) return "boots";
+    // Elytra
+    if (base === "elytra") return "elytra";
+    // Shields
+    if (base === "shield") return "shield";
+    return null;
+}
+
+// Check if an enchantment is valid for an item type
+function isEnchantmentValidForItem(enchantId, itemTypeId) {
+    const category = getItemCategory(itemTypeId);
+    if (!category) return true; // Unknown item type, allow (could be modded)
+    const allowed = ENCHANTMENT_ALLOWED_CATEGORIES[enchantId];
+    if (!allowed) return true; // Unknown enchantment, allow
+    // Axes are tools that can also take the damage enchants (vanilla enchanting table)
+    if (category === "axe") return allowed.includes("tool") || allowed.includes("axe");
+    return allowed.includes(category);
+}
+
+// Validate a single item's enchantments
+// Returns array of violation strings, empty if valid
+function validateItemEnchantments(item) {
+    const violations = [];
+    if (!item) return violations;
+    try {
+        const enchantable = item.getComponent("enchantable");
+        if (!enchantable) return violations;
+        const enchants = enchantable.getEnchantments();
+        if (!enchants || enchants.length === 0) return violations;
+
+        const itemTypeId = item.typeId;
+        const seenGroups = new Map(); // group index -> enchantment id
+
+        for (const enchant of enchants) {
+            const enchantId = enchant.type.id; // e.g., "minecraft:sharpness"
+            const level = enchant.level;
+
+            // 1. Check max level
+            const maxLevel = MAX_ENCHANTMENT_LEVELS[enchantId];
+            if (maxLevel !== undefined && level > maxLevel) {
+                violations.push(`${enchantId.replace("minecraft:", "")} level ${level} (max ${maxLevel})`);
+            }
+
+            // 2. Check item compatibility
+            if (!isEnchantmentValidForItem(enchantId, itemTypeId)) {
+                violations.push(`${enchantId.replace("minecraft:", "")} on incompatible item (${itemTypeId.replace("minecraft:", "")})`);
+            }
+
+            // 3. Track incompatible groups
+            for (let gi = 0; gi < INCOMPATIBLE_ENCHANTMENT_GROUPS.length; gi++) {
+                const group = INCOMPATIBLE_ENCHANTMENT_GROUPS[gi];
+                if (group.includes(enchantId)) {
+                    if (seenGroups.has(gi)) {
+                        const other = seenGroups.get(gi);
+                        violations.push(`Incompatible enchantments: ${enchantId.replace("minecraft:", "")} + ${other.replace("minecraft:", "")}`);
+                    } else {
+                        seenGroups.set(gi, enchantId);
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        // Enchantable component not available or other error
+    }
+    return violations;
+}
+
+// Scan a player's inventory and armor for impossible enchantments.
+// Players who just joined are skipped by the live scan until the join purge
+// below has run, so leftovers from a previous session never count as an offense.
+const enchantJoinGrace = new Set();
+
+// Equipment slots checked in addition to the inventory container. Mainhand is
+// left out on purpose: it is the selected hotbar slot, which the inventory loop
+// already covers (checking it twice would double-report the same item).
+const ENCHANT_EQUIPMENT_SLOTS = ["Offhand", "Head", "Chest", "Legs", "Feet"];
+
+// Remove every item with impossible enchantments from the inventory AND the
+// worn armor / offhand, in a single pass, and return what was removed. Each
+// item is cleared from the exact slot it was found in. The whole sweep finishes
+// before any punishment, so a ban/kick can never leave a bad item behind that
+// would re-trigger (and re-ban) the player the moment they rejoin.
+function purgeImpossibleEnchantments(player) {
+    const removed = [];
+    try {
+        const container = player.getComponent("inventory")?.container;
+        if (container) {
+            for (let i = 0; i < container.size; i++) {
+                const item = container.getItem(i);
+                if (!item) continue;
+                const issues = validateItemEnchantments(item);
+                if (issues.length === 0) continue;
+                container.setItem(i, undefined);
+                removed.push({ slot: `inv:${i}`, item: item.typeId.replace("minecraft:", ""), issues });
+            }
+        }
+    } catch (e) {}
+    try {
+        const equippable = player.getComponent("equippable");
+        if (equippable) {
+            for (const slot of ENCHANT_EQUIPMENT_SLOTS) {
+                let item;
+                try { item = equippable.getEquipment(slot); } catch (e) { continue; }
+                if (!item) continue;
+                const issues = validateItemEnchantments(item);
+                if (issues.length === 0) continue;
+                try { equippable.setEquipment(slot, undefined); } catch (e) {}
+                removed.push({ slot: slot.toLowerCase(), item: item.typeId.replace("minecraft:", ""), issues });
+            }
+        }
+    } catch (e) {}
+    return removed;
+}
+
+function summarizeEnchantViolations(removed) {
+    return removed.map(v => `§c${v.slot}§f(${v.item}): ${v.issues.join(", ")}`).join("; ");
+}
+
+function scanPlayerEnchantments(player) {
+    if (!getEnchantmentScanSetting()) return;
+    if (player.hasTag("admin")) return;
+    if (enchantJoinGrace.has(player.name)) return;
+    const removed = purgeImpossibleEnchantments(player);
+    if (removed.length === 0) return;
+    const summary = summarizeEnchantViolations(removed);
+    broadcastAlert(`§e${player.name} §fhad item(s) with impossible enchantments removed: ${summary}`);
+    recordDupeHistory(player.name, `Impossible Enchantments: ${summary}`, player.dimension.id);
+    try { player.playSound("note.bass", { pitch: 0.5, volume: 1 }); } catch (e) {}
+    recordDupeAttempt(player); // last: this may ban/kick, and the sweep is done
+}
+
+// Periodic enchantment scan
+system.runInterval(() => {
+    if (!getEnchantmentScanSetting()) return;
+    for (const player of world.getPlayers()) {
+        try { scanPlayerEnchantments(player); } catch (e) {}
+    }
+}, 60); // Every 3 seconds (60 ticks)
+
+// On join, silently remove impossibly-enchanted items left over from a previous
+// session. Like the illegal-item join purge, this is deliberately NOT counted as
+// an offense, otherwise a leftover item would re-ban the player the instant their
+// ban expired (a ban loop). Admins are still notified; anything obtained after
+// joining is punished normally by the live scan.
+world.afterEvents.playerSpawn.subscribe((event) => {
+    if (!event.initialSpawn) return;
+    if (!getEnchantmentScanSetting()) return;
+    const player = event.player;
+    if (player.hasTag("admin")) return;
+    const name = player.name;
+    enchantJoinGrace.add(name);
+    system.runTimeout(() => {
+        try {
+            if (player.isValid) {
+                const removed = purgeImpossibleEnchantments(player);
+                if (removed.length) {
+                    notifyAdmins(`§e${name}§f joined with impossibly-enchanted item(s) — removed, no ban: ${summarizeEnchantViolations(removed)}§f.`);
+                }
+            }
+        } catch (e) {}
+        enchantJoinGrace.delete(name);
+    }, 100); // 5 seconds after join
+});
+
 // --- NEARBY CONTAINER SCANNING ---
 // A single cube sweep per player handles BOTH bundle/shulker blocking and
 // illegal-item removal, so we only fetch each nearby block once (previously
@@ -1734,8 +2068,6 @@ function scanNearbyContainers() {
     const illegalOn = getIllegalItemsSetting();
     const pistonOn = getPistonProtectionSetting();
     if (!bundleOn && !illegalOn && !pistonOn) return;
-    // TNT is checked as part of piston protection unless TNT duping is allowed.
-    const tntIncluded = pistonOn && !getAllowTntDupeSetting();
 
     for (const player of world.getPlayers()) {
         try {
@@ -1754,7 +2086,7 @@ function scanNearbyContainers() {
                             const block = dimension.getBlock({ x: baseX + dx, y: baseY + dy, z: baseZ + dz });
                             if (!block) continue;
                             const typeId = block.typeId;
-                            if (pistonOn && isPistonType(typeId)) { checkPistonSetup(block, dimension, tntIncluded); continue; }
+                            if (pistonOn && isPistonType(typeId)) { checkPistonSetup(block, dimension); continue; }
                             const doBundle = bundleOn && isBundleScanContainer(typeId);
                             const doIllegal = scanIllegal && isIllegalScanContainer(typeId);
                             if (!doBundle && !doIllegal) continue;
@@ -1916,10 +2248,7 @@ function runSpawnCheck(player) {
         if (!container) return; // still loading; re-checking later is safe
         const currentMap = getPlayerInventoryMap(player);
         let detectedDupe = false;
-        const allowTnt = getAllowTntDupeSetting();
         for (const typeId in currentMap) {
-            // TNT duping allowed: TNT gained while offline isn't treated as a dupe.
-            if (allowTnt && isTntBlock(typeId)) continue;
             const currentCount = currentMap[typeId];
             const savedCount = savedMap[typeId] || 0;
             if (currentCount > savedCount) {
@@ -2057,44 +2386,6 @@ world.afterEvents.playerPlaceBlock.subscribe((event) => {
     } catch (e) { console.warn(`[Anticheat] Failed to remove banned block: ${e}`); }
 });
 
-// --- BEDROCK BREAK PROTECTION ---
-world.beforeEvents.playerBreakBlock.subscribe((event) => {
-    if (!getBedrockProtectionSetting()) return;
-    if (event.block.typeId !== "minecraft:bedrock") return;
-    if (event.player.hasTag("admin")) return;
-    event.cancel = true;
-    const player = event.player;
-    system.run(() => {
-        broadcastAlert(`§e${player.name} §ftried to break §cbedrock§f!`);
-        recordDupeAttempt(player);
-        recordDupeHistory(player.name, "Attempted Bedrock Break", player.dimension.id);
-        player.playSound("note.bass", { pitch: 0.5, volume: 1 });
-    });
-});
-
-// --- MINECART CHEST DUPE DETECTION ---
-const recentMinecartBreaks = new Map();
-
-world.afterEvents.entityRemove.subscribe((event) => {
-    if (!getMinecartProtectionSetting()) return;
-    if (!event.typeId?.includes("chest_minecart")) return;
-    const pos = event.location;
-    if (!pos) return;
-    const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
-    const now = Date.now();
-    const last = recentMinecartBreaks.get(key);
-    if (last && now - last < 3000) {
-        for (const player of world.getPlayers({ location: pos, maxDistance: 8 })) {
-            if (player.hasTag("admin")) continue;
-            broadcastAlert(`§e${player.name} §fmay be attempting a §cminecart chest dupe§f!`);
-            recordDupeAttempt(player, false); // heuristic/"suspected": log only, never auto-ban
-            recordDupeHistory(player.name, "Suspected Minecart Chest Dupe", player.dimension.id);
-        }
-    }
-    recentMinecartBreaks.set(key, now);
-    system.runTimeout(() => recentMinecartBreaks.delete(key), 5000);
-});
-
 // --- PISTON CONTAINER DUPE PROTECTION ---
 // Pushing a container block-entity (shulker box / chest / barrel) with a piston
 // is a known Bedrock duplication glitch. We break the setup by popping the
@@ -2174,30 +2465,6 @@ function neutralizePistonSetup(pistonBlock, containerName, player) {
     } catch (e) {}
 }
 
-// TNT dupers work by a piston moving a TNT block — either directly, or stuck to a
-// slime/honey block that is being pushed. TNT uses the same id as block and item.
-function isTntBlock(typeId) {
-    return typeId === "minecraft:tnt" || typeId === "minecraft:underwater_tnt";
-}
-
-// Sticky blocks drag their neighbours along when pushed; most TNT dupers carry
-// the TNT this way.
-function isStickyBlock(typeId) {
-    return typeId === "minecraft:slime" || typeId === "minecraft:honey_block";
-}
-
-// True if any of the 6 blocks touching (x,y,z) is TNT.
-function hasAdjacentTnt(dimension, x, y, z) {
-    const dirs = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
-    for (const [dx, dy, dz] of dirs) {
-        try {
-            const b = dimension.getBlock({ x: x + dx, y: y + dy, z: z + dz });
-            if (b && isTntBlock(b.typeId)) return true;
-        } catch (e) {}
-    }
-    return false;
-}
-
 // True if any of the 6 blocks touching (x,y,z) is a shulker box.
 function hasAdjacentShulker(dimension, x, y, z) {
     const dirs = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
@@ -2216,9 +2483,7 @@ function hasAdjacentShulker(dimension, x, y, z) {
 // virtually never a legit build). We still trace the push line as a bonus so a
 // container behind a pushed block (e.g. a lightning rod), or a chest/barrel in
 // the push path, is caught too.
-// tntOn: whether TNT counts as dupe-prone, i.e. TNT duping is NOT allowed. With it
-// false (the default) this behaves exactly as it did before TNT support existed.
-function checkPistonSetup(pistonBlock, dimension, tntOn = false) {
+function checkPistonSetup(pistonBlock, dimension) {
     try {
         const px = pistonBlock.location.x, py = pistonBlock.location.y, pz = pistonBlock.location.z;
         if (hasAdjacentShulker(dimension, px, py, pz)) { neutralizePistonSetup(pistonBlock, "shulker_box", null); return; }
@@ -2231,11 +2496,6 @@ function checkPistonSetup(pistonBlock, dimension, tntOn = false) {
             const t = b.typeId;
             if (isPistonDupeContainer(t)) { neutralizePistonSetup(pistonBlock, t.replace("minecraft:", ""), null); return; }
             if (hasAdjacentShulker(dimension, cx, cy, cz)) { neutralizePistonSetup(pistonBlock, "shulker_box", null); return; }
-            // TNT only counts when this piston would actually move it: in the push
-            // line, or stuck to a slime/honey block in the push line. TNT that merely
-            // sits next to a piston isn't moved by it, so it's left alone.
-            if (tntOn && isTntBlock(t)) { neutralizePistonSetup(pistonBlock, "TNT", null); return; }
-            if (tntOn && isStickyBlock(t) && hasAdjacentTnt(dimension, cx, cy, cz)) { neutralizePistonSetup(pistonBlock, "TNT", null); return; }
             if (isImmovableForPiston(t)) return; // air/obsidian/gap — nothing pushed past here
         }
     } catch (e) {}
@@ -2305,8 +2565,7 @@ world.afterEvents.entitySpawn.subscribe((event) => {
         const stack = ent.getComponent("minecraft:item")?.itemStack;
         if (!stack) return;
         const id = stack.typeId;
-        // Containers always; TNT as well unless TNT duping is allowed.
-        if (!isPistonDupeContainer(id) && !(isTntBlock(id) && !getAllowTntDupeSetting())) return;
+        if (!isPistonDupeContainer(id)) return;
         const dimension = ent.dimension;
         const loc = ent.location;
         if (!pistonWithin(dimension, loc, 3)) return; // only near a piston
@@ -2337,7 +2596,6 @@ world.afterEvents.entitySpawn.subscribe((event) => {
 // essentially never tossed through portals in normal play (you carry them).
 function scanPortalItems() {
     if (!getPortalProtectionSetting()) return;
-    const allowTnt = getAllowTntDupeSetting();
     for (const player of world.getPlayers()) {
         const dimension = player.dimension;
         let items;
@@ -2347,8 +2605,7 @@ function scanPortalItems() {
             try {
                 const stack = ent.getComponent("minecraft:item")?.itemStack;
                 if (!stack) continue;
-                // Containers always; TNT as well unless TNT duping is allowed.
-                if (!isPistonDupeContainer(stack.typeId) && !(isTntBlock(stack.typeId) && !allowTnt)) continue;
+                if (!isPistonDupeContainer(stack.typeId)) continue;
                 const block = dimension.getBlock(ent.location);
                 if (!block || block.typeId !== "minecraft:portal") continue; // nether portal block
                 const loc = { x: ent.location.x, y: ent.location.y, z: ent.location.z };

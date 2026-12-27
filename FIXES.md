@@ -228,41 +228,6 @@ per player per flush. The 20-tick full sweep is kept as a backstop in case a cha
 ever lands without firing the event, and the subscription is wrapped so a build
 without the event degrades to the timer instead of failing to load.
 
-## Allow TNT Duping toggle (new, default OFF)
-
-A single switch deciding whether TNT is inside the anticheat's normal dupe
-protections or exempt from them — the same idea as Paper's
-`allow-piston-duplication`, which also defaults to off.
-
-- **Off (default) — TNT can't be duped.** TNT is treated like any other dupe-prone
-  item by the protections that already exist:
-  - *Piston protection* pops a piston that would move TNT — TNT in its push line,
-    or TNT stuck to a slime/honey block in its push line (how most TNT dupers carry
-    it). TNT that merely sits next to a piston isn't moved by it and is left alone.
-  - *Duped-item cleanup* removes extra TNT item copies that drop on the same block
-    next to a piston, exactly as it does for containers.
-  - *Nether portal protection* removes TNT items dropped into a portal, closing the
-    portal + force-quit route for TNT.
-  - *Inventory Sync* handles TNT as it always did.
-- **On — TNT can be duped.** TNT is exempt from all four, including Inventory Sync,
-  so TNT duping works by any method.
-
-Each protection still obeys its own toggle: if Piston Dupe Protection is off, no
-pistons are popped for TNT either. Toggle with `/cheats:tnt` or in the panel;
-shown in `/cheats:status`.
-
-**Not breaking anything.** `checkPistonSetup` gained only an optional `tntOn`
-parameter (default `false`) and two `tntOn`-gated lines — every original line is
-unchanged. Verified by running the real function against 14 simulated block
-layouts alongside the original from `main`: with TNT duping allowed it matched the
-original in every case. The duped-item cleanup handler was exercised the same way.
-
-**Behaviour fix included.** The duped-item cleanup keyed recent drops by position
-only, so two *different* items landing on the same block within a second counted
-as a duplicated pair and the second (legitimate) one was deleted. It's now keyed by
-item type and position, which matches its documented intent and also stops a TNT
-drop from pairing with a container drop.
-
 ## Player freeze (new)
 
 Admins can freeze a player in place for questioning: `/cheats:freeze <player>`,
@@ -307,16 +272,13 @@ join grace stops the live scan from punishing those same leftovers. That
 definitively breaks the loop: a returning player always starts clean, while
 anything they obtain after joining is punished normally.
 
-## First-offense warning + minecart excluded from auto-ban (new)
+## First-offense warning (new)
 
 - With auto-ban on, a player's **first** confident dupe is now a one-time public
   warning broadcast to everyone ("<name>, I see that you have tried to dupe. Do it
   again and see what happens.") instead of an immediate ban. Every offense after
   that bans at the next tier (2nd → tier 1, 3rd → tier 2, …). The warned state
   (`cheats:warned`) resets when the player's log is cleared.
-- The heuristic **"suspected minecart chest dupe"** detection is now log-only for
-  auto-ban (like Inventory Sync), since it's the most speculative check — it won't
-  warn or ban, only alert + log.
 
 ## Simplified escalation: single Auto-ban toggle (new)
 
@@ -472,7 +434,7 @@ rejoin. See recommendation #4 for capping that persisted data.
   A legitimate player using a hopper to sort shulker boxes will lose them. This
   is aggressive but matches the pack's stated "block the transaction" intent.
 - **Nearby-container detection attributes items to the closest player.** The
-  illegal-container and minecart-dupe alerts blame whichever non-admin player
+  illegal-container alerts blame whichever non-admin player
   is within range, which can flag innocent bystanders.
 - **Inventory-sync detection is heuristic.** It compares your inventory on
   rejoin against the last snapshot taken while you were online and removes any
@@ -531,3 +493,137 @@ rejoin. See recommendation #4 for capping that persisted data.
 10. **Unit-testable structure.** Splitting the pure logic (e.g. `isIllegalItem`,
     inventory-diffing) out of the Minecraft API calls would let you test the
     detection rules outside the game.
+
+---
+
+## New Features Added (This Update)
+
+### 1. Impossible Enchantment Scanner (`cheats:enchantscan`)
+
+**What it detects:**
+- Enchantment levels above vanilla maximums (e.g., Sharpness 10, Efficiency 10)
+- Incompatible enchantment combinations (Sharpness + Smite + Bane of Arthropods on same sword; Protection + Fire Protection + Blast Protection + Projectile Protection on same armor; Infinity + Mending on same bow; Multishot + Piercing on same crossbow; Depth Strider + Frost Walker on same boots)
+- Enchantments on wrong item types (e.g., Sharpness on a pickaxe, Power on a sword, Feather Falling on a helmet)
+
+**How it works:**
+- Scans all player inventory slots + armor/offhand/mainhand every 3 seconds (60 ticks)
+- Also scans on player join (5 seconds after spawn)
+- Uses vanilla max level data and enchantment-category compatibility maps
+- Unknown modded items/enchantments are allowed by default (whitelist approach)
+- Violations are alerted, logged to dupe history, and count toward auto-ban escalation
+- Items with impossible enchantments are removed — from the inventory, worn armor and the offhand
+
+**Commands:**
+- `/cheats:enchantscan` — Toggle on/off (operator)
+- `/cheats:status` — Shows "Impossible Enchantment Scanner: ENABLED/DISABLED"
+- `/cheats:ui` → Settings → "Impossible Enchantment Scanner" toggle
+
+**Default:** ON
+
+---
+
+### 2. Discord alerts via Bedrock Relay
+
+Bedrock's script API cannot make HTTP requests, so the anticheat does not talk to
+Discord itself. Instead every alert (`broadcastAlert`), escalation
+(`notifyAdmins`) and ban announcement is emitted as a script event
+`discord:message` with the payload `{ "message": "**<title>**\n<text>" }`
+(colour codes stripped). **Bedrock Relay** listens for that event and forwards it
+to Discord. No webhook URL is stored in the addon. If Bedrock Relay isn't
+installed, the event is simply ignored — nothing breaks.
+
+**Commands:**
+- `/cheats:relaytest` — Send a test message through Bedrock Relay (operator)
+- `/cheats:status` — Shows how Discord alerts are sent
+
+---
+
+### 3. Enhanced UI Panel
+
+- Added "Impossible Enchantment Scanner" toggle (Settings now has 13 toggles)
+
+---
+
+## v1.3.87 — Manual ban chat announcement (new)
+
+When an admin uses `/cheats:ban <player> [days]`, the ban is now **announced to all players in chat** (matching the auto-ban announcement style). Previously it only notified the admin who ran the command.
+
+**Before:** Only the admin saw "`<name> has been banned (X days)`"
+
+**After:** Everyone sees:
+```
+§l§e[Anticheat] §r§c<player> §fhas been §c§lBANNED §r§fby admin §e<admin>§f §7(X days/permanent)§f.
+```
+And the admin still gets their private confirmation.
+
+This makes manual bans visible to the server the same way auto-bans are, so players know when someone is banned and for how long.
+
+---
+
+## v1.3.88 — Ban announcements relayed to Discord via Bedrock Relay (new)
+
+Both **auto-bans** and **manual bans** (`/cheats:ban`) now also send the ban announcement to Discord through Bedrock Relay.
+
+- Auto-ban: sent with title "**Auto-Ban**"
+- Manual ban: sent with title "**Manual Ban**"
+
+The message includes the banned player's name, the admin who banned them (for manual), and the ban duration. Color codes are stripped for Discord readability.
+
+This works on both Realms and dedicated servers — no webhook URL needed in the addon.
+
+---
+
+## v1.3.89 — Enchantment scanner & status fixes
+
+- **`/cheats:status` showed nothing.** It called `getWebhookUrl()`, which doesn't
+  exist, so the command errored before printing. The leftover line was removed.
+  The status line for Discord no longer claims the relay is "ACTIVE" (the addon
+  can't know whether Bedrock Relay is installed); it now says how alerts are sent.
+- **Legit enchanted axes were deleted and counted as an offense.** Axes were
+  treated as tools only, so Sharpness / Smite / Bane of Arthropods on an axe —
+  obtainable straight from an enchanting table — was flagged as "incompatible".
+  Axes now accept the tool enchantments plus those three damage enchantments
+  (still not Looting / Fire Aspect / Knockback, which axes can't get).
+- **Flagged armor/offhand was never removed, re-flagging every 3 seconds.** The
+  scan checked worn armor and the offhand but only removed from the inventory, so
+  a worn item alerted (chat + Discord) and counted an offense on every scan —
+  warning, then a ban 3 seconds later, then another ban the moment it expired
+  (the same ban loop fixed earlier for illegal items). Items are now cleared from
+  the exact slot they were found in, including armor and offhand, and the whole
+  sweep finishes **before** the offense is recorded. Mainhand is no longer
+  checked separately (it's the selected hotbar slot, already covered), so one
+  item isn't reported twice.
+- **Join purge, no offense.** Like illegal items, impossibly-enchanted items a
+  player still has when they join are removed silently (admins notified, not
+  counted as an offense), and the live scan waits until that purge has run. This
+  stops a leftover item from re-banning someone as soon as their ban ends.
+- **Correct Bedrock IDs.** Curse of Binding and Curse of Vanishing are
+  `minecraft:binding` / `minecraft:vanishing` on Bedrock (not `*_curse`), so they
+  were silently skipped; fixed. Removed the fake `minecraft:shears` entry. Added
+  max levels for Soul Speed (3), Density (5), Breach (4) and Wind Burst (3).
+- **More impossible combos caught:** Silk Touch + Fortune, Riptide + Loyalty,
+  Riptide + Channeling (Loyalty + Channeling together is still allowed — it's legit).
+
+---
+
+## v1.3.90 — Removed Bedrock Break Protection, Minecart Dupe Detection and the TNT toggle
+
+These three systems were removed completely: their settings, panel toggles,
+`/cheats:bedrock`, `/cheats:minecart` and `/cheats:tnt` commands, help and status
+lines, and all of their detection code.
+
+- **Bedrock Break Protection** — bedrock can't be broken in survival anyway.
+- **Minecart Chest Dupe Detection** — speculative heuristic; the glitch wasn't
+  being seen in practice.
+- **Allow TNT Duping** — there are no working TNT dupers on Bedrock Edition. TNT
+  is now an ordinary item again: piston protection, the duped-item cleanup and
+  nether portal protection only handle containers (shulker boxes, chests, trapped
+  chests, barrels), exactly as before the toggle existed. `checkPistonSetup` is
+  byte-for-byte the pre-TNT version.
+
+Kept from the TNT work: the duped-item cleanup keys recent drops by **item type
+and position** (it used to key by position only, so two *different* items
+landing on the same block within a second were treated as a duplicated pair and
+the second, legitimate one was deleted).
+
+Settings now has 10 toggles. Nothing else changed.
