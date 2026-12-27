@@ -228,41 +228,6 @@ per player per flush. The 20-tick full sweep is kept as a backstop in case a cha
 ever lands without firing the event, and the subscription is wrapped so a build
 without the event degrades to the timer instead of failing to load.
 
-## Allow TNT Duping toggle (new, default OFF)
-
-A single switch deciding whether TNT is inside the anticheat's normal dupe
-protections or exempt from them — the same idea as Paper's
-`allow-piston-duplication`, which also defaults to off.
-
-- **Off (default) — TNT can't be duped.** TNT is treated like any other dupe-prone
-  item by the protections that already exist:
-  - *Piston protection* pops a piston that would move TNT — TNT in its push line,
-    or TNT stuck to a slime/honey block in its push line (how most TNT dupers carry
-    it). TNT that merely sits next to a piston isn't moved by it and is left alone.
-  - *Duped-item cleanup* removes extra TNT item copies that drop on the same block
-    next to a piston, exactly as it does for containers.
-  - *Nether portal protection* removes TNT items dropped into a portal, closing the
-    portal + force-quit route for TNT.
-  - *Inventory Sync* handles TNT as it always did.
-- **On — TNT can be duped.** TNT is exempt from all four, including Inventory Sync,
-  so TNT duping works by any method.
-
-Each protection still obeys its own toggle: if Piston Dupe Protection is off, no
-pistons are popped for TNT either. Toggle with `/cheats:tnt` or in the panel;
-shown in `/cheats:status`.
-
-**Not breaking anything.** `checkPistonSetup` gained only an optional `tntOn`
-parameter (default `false`) and two `tntOn`-gated lines — every original line is
-unchanged. Verified by running the real function against 14 simulated block
-layouts alongside the original from `main`: with TNT duping allowed it matched the
-original in every case. The duped-item cleanup handler was exercised the same way.
-
-**Behaviour fix included.** The duped-item cleanup keyed recent drops by position
-only, so two *different* items landing on the same block within a second counted
-as a duplicated pair and the second (legitimate) one was deleted. It's now keyed by
-item type and position, which matches its documented intent and also stops a TNT
-drop from pairing with a container drop.
-
 ## Player freeze (new)
 
 Admins can freeze a player in place for questioning: `/cheats:freeze <player>`,
@@ -307,16 +272,13 @@ join grace stops the live scan from punishing those same leftovers. That
 definitively breaks the loop: a returning player always starts clean, while
 anything they obtain after joining is punished normally.
 
-## First-offense warning + minecart excluded from auto-ban (new)
+## First-offense warning (new)
 
 - With auto-ban on, a player's **first** confident dupe is now a one-time public
   warning broadcast to everyone ("<name>, I see that you have tried to dupe. Do it
   again and see what happens.") instead of an immediate ban. Every offense after
   that bans at the next tier (2nd → tier 1, 3rd → tier 2, …). The warned state
   (`cheats:warned`) resets when the player's log is cleared.
-- The heuristic **"suspected minecart chest dupe"** detection is now log-only for
-  auto-ban (like Inventory Sync), since it's the most speculative check — it won't
-  warn or ban, only alert + log.
 
 ## Simplified escalation: single Auto-ban toggle (new)
 
@@ -472,7 +434,7 @@ rejoin. See recommendation #4 for capping that persisted data.
   A legitimate player using a hopper to sort shulker boxes will lose them. This
   is aggressive but matches the pack's stated "block the transaction" intent.
 - **Nearby-container detection attributes items to the closest player.** The
-  illegal-container and minecart-dupe alerts blame whichever non-admin player
+  illegal-container alerts blame whichever non-admin player
   is within range, which can flag innocent bystanders.
 - **Inventory-sync detection is heuristic.** It compares your inventory on
   rejoin against the last snapshot taken while you were online and removes any
@@ -641,3 +603,27 @@ This works on both Realms and dedicated servers — no webhook URL needed in the
   max levels for Soul Speed (3), Density (5), Breach (4) and Wind Burst (3).
 - **More impossible combos caught:** Silk Touch + Fortune, Riptide + Loyalty,
   Riptide + Channeling (Loyalty + Channeling together is still allowed — it's legit).
+
+---
+
+## v1.3.90 — Removed Bedrock Break Protection, Minecart Dupe Detection and the TNT toggle
+
+These three systems were removed completely: their settings, panel toggles,
+`/cheats:bedrock`, `/cheats:minecart` and `/cheats:tnt` commands, help and status
+lines, and all of their detection code.
+
+- **Bedrock Break Protection** — bedrock can't be broken in survival anyway.
+- **Minecart Chest Dupe Detection** — speculative heuristic; the glitch wasn't
+  being seen in practice.
+- **Allow TNT Duping** — there are no working TNT dupers on Bedrock Edition. TNT
+  is now an ordinary item again: piston protection, the duped-item cleanup and
+  nether portal protection only handle containers (shulker boxes, chests, trapped
+  chests, barrels), exactly as before the toggle existed. `checkPistonSetup` is
+  byte-for-byte the pre-TNT version.
+
+Kept from the TNT work: the duped-item cleanup keys recent drops by **item type
+and position** (it used to key by position only, so two *different* items
+landing on the same block within a second were treated as a duplicated pair and
+the second, legitimate one was deleted).
+
+Settings now has 10 toggles. Nothing else changed.
