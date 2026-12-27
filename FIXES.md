@@ -549,7 +549,7 @@ rejoin. See recommendation #4 for capping that persisted data.
 - Uses vanilla max level data and enchantment-category compatibility maps
 - Unknown modded items/enchantments are allowed by default (whitelist approach)
 - Violations are alerted, logged to dupe history, and count toward auto-ban escalation
-- Items with impossible enchantments are removed from inventory
+- Items with impossible enchantments are removed — from the inventory, worn armor and the offhand
 
 **Commands:**
 - `/cheats:enchantscan` — Toggle on/off (operator)
@@ -560,107 +560,25 @@ rejoin. See recommendation #4 for capping that persisted data.
 
 ---
 
-### 2. Discord Webhook Integration (`cheats:webhook`)
+### 2. Discord alerts via Bedrock Relay
 
-**Architecture:** Bedrock's script API cannot make direct HTTP requests. The anticheat queues webhook messages in a dynamic property (`cheats:webhookQueue`), and an external **bridge script** (Node.js, Python, etc.) reads this queue and POSTs to Discord.
-
-**Setup:**
-1. Create a Discord webhook in your server settings → Copy the URL
-2. In-game: `/cheats:webhook https://discord.com/api/webhooks/YOUR/WEBHOOK/URL`
-3. Run the bridge script (see example below) on a machine with access to the world's dynamic properties (via a Bedrock server wrapper or API)
-
-**What gets sent:**
-- All alerts (`broadcastAlert`) — yellow embed
-- All escalations (`notifyAdmins`) — red embed
-- Test messages (`/cheats:webhooktest`) — green embed
-- Each embed includes: title, description (color codes stripped), timestamp, footer
+Bedrock's script API cannot make HTTP requests, so the anticheat does not talk to
+Discord itself. Instead every alert (`broadcastAlert`), escalation
+(`notifyAdmins`) and ban announcement is emitted as a script event
+`discord:message` with the payload `{ "message": "**<title>**\n<text>" }`
+(colour codes stripped). **Bedrock Relay** listens for that event and forwards it
+to Discord. No webhook URL is stored in the addon. If Bedrock Relay isn't
+installed, the event is simply ignored — nothing breaks.
 
 **Commands:**
-- `/cheats:webhook <url>` — Set webhook URL (operator, validates format)
-- `/cheats:webhooktest` — Send test message (operator)
-- `/cheats:webhookqueue` — View queued messages (operator, for debugging)
-- `/cheats:webhookclear` — Clear queue (operator)
-- `/cheats:status` — Shows "Discord Webhook: SET/NOT SET"
-- `/cheats:ui` → Settings → "Discord Webhook URL" text field
-
-**Bridge Example (Node.js):**
-
-```javascript
-// bridge.js — Run with: node bridge.js
-// Requires: npm install bedrock-protocol prismarine-chat
-// This is a CONCEPTUAL example — adapt to your server wrapper/API
-
-const { BedrockServer } = require("bedrock-protocol"); // or your server API
-const fetch = require("node-fetch");
-
-const WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR/WEBHOOK/URL"; // Or read from config
-const QUEUE_PROPERTY = "cheats:webhookQueue";
-
-async function processQueue() {
-    // This depends on HOW you access world dynamic properties
-    // Common approaches:
-    // 1. If using a Bedrock server wrapper with JS API (like bedrock-server-cli)
-    // 2. If using a custom addon that exposes an HTTP endpoint
-    // 3. If using a database-backed server (like PocketMine/Nukkit with script support)
-    
-    // PSEUDOCODE - replace with your actual dynamic property access:
-    const queue = await getWorldDynamicProperty(QUEUE_PROPERTY); // Returns parsed JSON array
-    if (!queue || queue.length === 0) return;
-
-    for (const entry of queue) {
-        const payload = {
-            embeds: [{
-                title: entry.title,
-                description: entry.description,
-                color: entry.color,
-                timestamp: new Date(entry.t).toISOString(),
-                footer: { text: "Vinny's Anticheat" }
-            }]
-        };
-        try {
-            await fetch(entry.url || WEBHOOK_URL, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload)
-            });
-            console.log(`[Bridge] Sent webhook: ${entry.title}`);
-        } catch (e) {
-            console.error(`[Bridge] Failed to send webhook: ${e.message}`);
-        }
-    }
-
-    // Clear queue after successful send
-    await setWorldDynamicProperty(QUEUE_PROPERTY, JSON.stringify([]));
-}
-
-// Poll every 5 seconds
-setInterval(processQueue, 5000);
-console.log("[Bridge] Discord webhook bridge started");
-```
-
-**Alternative: Simple File-Based Bridge**
-
-If your server wrapper can't access dynamic properties directly, have the anticheat write to a file (requires file system access, which Bedrock addons don't have natively). Instead, use a **command-based export**:
-
-```javascript
-// In anticheat (add if needed):
-// /cheats:webhookexport — outputs queue as JSON to chat/logs for external parsing
-```
-
-**Production Recommendations:**
-- Run bridge on same machine as server for low latency
-- Add authentication/validation to bridge endpoint
-- Use a dedicated Discord bot instead of webhook for richer features (mentions, threads, components)
-- Add rate limiting to avoid Discord API limits
-- Log failed sends for retry
+- `/cheats:relaytest` — Send a test message through Bedrock Relay (operator)
+- `/cheats:status` — Shows how Discord alerts are sent
 
 ---
 
 ### 3. Enhanced UI Panel
 
-- Added "Impossible Enchantment Scanner" toggle
-- Added "Discord Webhook URL" text field (shows current URL, updates on submit)
-- All toggles persist dynamically
+- Added "Impossible Enchantment Scanner" toggle (Settings now has 13 toggles)
 
 ---
 
@@ -690,3 +608,36 @@ Both **auto-bans** and **manual bans** (`/cheats:ban`) now also send the ban ann
 The message includes the banned player's name, the admin who banned them (for manual), and the ban duration. Color codes are stripped for Discord readability.
 
 This works on both Realms and dedicated servers — no webhook URL needed in the addon.
+
+---
+
+## v1.3.89 — Enchantment scanner & status fixes
+
+- **`/cheats:status` showed nothing.** It called `getWebhookUrl()`, which doesn't
+  exist, so the command errored before printing. The leftover line was removed.
+  The status line for Discord no longer claims the relay is "ACTIVE" (the addon
+  can't know whether Bedrock Relay is installed); it now says how alerts are sent.
+- **Legit enchanted axes were deleted and counted as an offense.** Axes were
+  treated as tools only, so Sharpness / Smite / Bane of Arthropods on an axe —
+  obtainable straight from an enchanting table — was flagged as "incompatible".
+  Axes now accept the tool enchantments plus those three damage enchantments
+  (still not Looting / Fire Aspect / Knockback, which axes can't get).
+- **Flagged armor/offhand was never removed, re-flagging every 3 seconds.** The
+  scan checked worn armor and the offhand but only removed from the inventory, so
+  a worn item alerted (chat + Discord) and counted an offense on every scan —
+  warning, then a ban 3 seconds later, then another ban the moment it expired
+  (the same ban loop fixed earlier for illegal items). Items are now cleared from
+  the exact slot they were found in, including armor and offhand, and the whole
+  sweep finishes **before** the offense is recorded. Mainhand is no longer
+  checked separately (it's the selected hotbar slot, already covered), so one
+  item isn't reported twice.
+- **Join purge, no offense.** Like illegal items, impossibly-enchanted items a
+  player still has when they join are removed silently (admins notified, not
+  counted as an offense), and the live scan waits until that purge has run. This
+  stops a leftover item from re-banning someone as soon as their ban ends.
+- **Correct Bedrock IDs.** Curse of Binding and Curse of Vanishing are
+  `minecraft:binding` / `minecraft:vanishing` on Bedrock (not `*_curse`), so they
+  were silently skipped; fixed. Removed the fake `minecraft:shears` entry. Added
+  max levels for Soul Speed (3), Density (5), Breach (4) and Wind Burst (3).
+- **More impossible combos caught:** Silk Touch + Fortune, Riptide + Loyalty,
+  Riptide + Channeling (Loyalty + Channeling together is still allowed — it's legit).

@@ -487,7 +487,6 @@ system.beforeEvents.startup.subscribe((init) => {
             const player = origin.sourceEntity;
             if (!player || player.typeId !== "minecraft:player") return { status: 0 };
             system.run(() => {
-                const webhookUrl = getWebhookUrl();
                 player.sendMessage(
                     `§e[Anticheat] Status:§r\n` +
                     `  Bundle/Shulker Box Blocking: ${getBundleBlockingSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
@@ -503,7 +502,7 @@ system.beforeEvents.startup.subscribe((init) => {
                     `  Admin-Only Alerts: ${getAdminOnlyAlerts() ? "§aENABLED" : "§cDISABLED"}§r\n` +
                     `  Auto-Ban Repeat Dupers: ${getAutoBanSetting() ? "§aENABLED" : "§cDISABLED"}§r\n` +
                     (getAutoBanSetting() ? `  §7Ban tiers (per offense): ${banTiersSummary()}§r\n` : "") +
-                    `  Bedrock Relay: §aACTIVE §7(sends alerts to Discord)`
+                    `  Discord: §7alerts sent as script event §fdiscord:message §7(needs Bedrock Relay installed)`
                 );
             });
             return { status: 0 };
@@ -1771,8 +1770,8 @@ const MAX_ENCHANTMENT_LEVELS = {
     "minecraft:thorns": 3,
     "minecraft:depth_strider": 3,
     "minecraft:frost_walker": 2,
-    "minecraft:binding_curse": 1,
-    "minecraft:vanishing_curse": 1,
+    "minecraft:binding": 1,
+    "minecraft:vanishing": 1,
     // Trident
     "minecraft:impaling": 5,
     "minecraft:riptide": 3,
@@ -1781,10 +1780,13 @@ const MAX_ENCHANTMENT_LEVELS = {
     // Fishing rod
     "minecraft:lure": 3,
     "minecraft:luck_of_the_sea": 3,
-    // Shears
-    "minecraft:shears": 1, // not a real enchantment, placeholder
     // Crossbow/Other
     "minecraft:swift_sneak": 3,
+    "minecraft:soul_speed": 3,
+    // Mace
+    "minecraft:density": 5,
+    "minecraft:breach": 4,
+    "minecraft:wind_burst": 3,
 };
 
 // Incompatible enchantment groups (only one from each group allowed per item)
@@ -1794,6 +1796,9 @@ const INCOMPATIBLE_ENCHANTMENT_GROUPS = [
     ["minecraft:depth_strider", "minecraft:frost_walker"],
     ["minecraft:infinity", "minecraft:mending"],
     ["minecraft:multishot", "minecraft:piercing"],
+    ["minecraft:silk_touch", "minecraft:fortune"],
+    ["minecraft:riptide", "minecraft:loyalty"],
+    ["minecraft:riptide", "minecraft:channeling"],
 ];
 
 // Valid item types for each enchantment category (simplified check)
@@ -1824,9 +1829,9 @@ const ENCHANTMENT_CATEGORIES = {
 
 // Map enchantment -> allowed categories
 const ENCHANTMENT_ALLOWED_CATEGORIES = {
-    "minecraft:sharpness": ["sword"],
-    "minecraft:smite": ["sword"],
-    "minecraft:bane_of_arthropods": ["sword"],
+    "minecraft:sharpness": ["sword", "axe"],
+    "minecraft:smite": ["sword", "axe"],
+    "minecraft:bane_of_arthropods": ["sword", "axe"],
     "minecraft:knockback": ["sword"],
     "minecraft:fire_aspect": ["sword"],
     "minecraft:looting": ["sword"],
@@ -1853,8 +1858,8 @@ const ENCHANTMENT_ALLOWED_CATEGORIES = {
     "minecraft:thorns": ["helmet", "chestplate", "leggings", "boots"],
     "minecraft:depth_strider": ["boots"],
     "minecraft:frost_walker": ["boots"],
-    "minecraft:binding_curse": ["helmet", "chestplate", "leggings", "boots", "elytra", "shield"],
-    "minecraft:vanishing_curse": ["tool", "sword", "bow", "crossbow", "helmet", "chestplate", "leggings", "boots", "trident", "fishing_rod", "elytra", "shield"],
+    "minecraft:binding": ["helmet", "chestplate", "leggings", "boots", "elytra", "shield"],
+    "minecraft:vanishing": ["tool", "sword", "bow", "crossbow", "helmet", "chestplate", "leggings", "boots", "trident", "fishing_rod", "elytra", "shield"],
     "minecraft:impaling": ["trident"],
     "minecraft:riptide": ["trident"],
     "minecraft:loyalty": ["trident"],
@@ -1870,7 +1875,7 @@ function getItemCategory(typeId) {
     // Swords
     if (base.endsWith("_sword")) return "sword";
     // Axes (both tool and weapon)
-    if (base.endsWith("_axe")) return "tool"; // axes can have both tool and weapon enchants
+    if (base.endsWith("_axe")) return "axe"; // axes take tool enchants plus sharpness/smite/bane
     // Pickaxes
     if (base.endsWith("_pickaxe")) return "tool";
     // Shovels
@@ -1908,6 +1913,8 @@ function isEnchantmentValidForItem(enchantId, itemTypeId) {
     if (!category) return true; // Unknown item type, allow (could be modded)
     const allowed = ENCHANTMENT_ALLOWED_CATEGORIES[enchantId];
     if (!allowed) return true; // Unknown enchantment, allow
+    // Axes are tools that can also take the damage enchants (vanilla enchanting table)
+    if (category === "axe") return allowed.includes("tool") || allowed.includes("axe");
     return allowed.includes(category);
 }
 
@@ -1959,69 +1966,68 @@ function validateItemEnchantments(item) {
     return violations;
 }
 
-// Scan a player's inventory and armor for impossible enchantments
-function scanPlayerEnchantments(player) {
-    if (!getEnchantmentScanSetting()) return;
-    if (player.hasTag("admin")) return;
+// Scan a player's inventory and armor for impossible enchantments.
+// Players who just joined are skipped by the live scan until the join purge
+// below has run, so leftovers from a previous session never count as an offense.
+const enchantJoinGrace = new Set();
 
-    const violations = [];
-    const inventory = player.getComponent("inventory")?.container;
-    if (!inventory) return;
+// Equipment slots checked in addition to the inventory container. Mainhand is
+// left out on purpose: it is the selected hotbar slot, which the inventory loop
+// already covers (checking it twice would double-report the same item).
+const ENCHANT_EQUIPMENT_SLOTS = ["Offhand", "Head", "Chest", "Legs", "Feet"];
 
-    // Check main inventory + hotbar
-    for (let i = 0; i < inventory.size; i++) {
-        const item = inventory.getItem(i);
-        if (!item) continue;
-        const itemViolations = validateItemEnchantments(item);
-        if (itemViolations.length > 0) {
-            violations.push({ slot: `inv:${i}`, item: item.typeId.replace("minecraft:", ""), issues: itemViolations });
-        }
-    }
-
-    // Check armor/offhand/mainhand via equippable
+// Remove every item with impossible enchantments from the inventory AND the
+// worn armor / offhand, in a single pass, and return what was removed. Each
+// item is cleared from the exact slot it was found in. The whole sweep finishes
+// before any punishment, so a ban/kick can never leave a bad item behind that
+// would re-trigger (and re-ban) the player the moment they rejoin.
+function purgeImpossibleEnchantments(player) {
+    const removed = [];
     try {
-        const equippable = player.getComponent("equippable");
-        const slots = ["Mainhand", "Offhand", "Head", "Chest", "Legs", "Feet"];
-        for (const slot of slots) {
-            const item = equippable?.getEquipment(slot);
-            if (!item) continue;
-            const itemViolations = validateItemEnchantments(item);
-            if (itemViolations.length > 0) {
-                violations.push({ slot: slot.toLowerCase(), item: item.typeId.replace("minecraft:", ""), issues: itemViolations });
-            }
-        }
-    } catch (e) {}
-
-    if (violations.length === 0) return;
-
-    // Report and optionally remove
-    const summary = violations.map(v => `§c${v.slot}§f(${v.item}): ${v.issues.join(", ")}`).join("; ");
-    broadcastAlert(`§e${player.name} §fhas impossible enchantments: ${summary}`);
-    recordDupeHistory(player.name, `Impossible Enchantments: ${summary}`, player.dimension.id);
-    recordDupeAttempt(player); // This will trigger escalation/auto-ban if enabled
-
-    // Remove the invalid enchantments by clearing the item (safer than trying to modify enchantments)
-    // Note: We can't easily remove just the enchantment via script API, so we remove the item
-    // and alert admins. Could be made configurable later.
-    for (const v of violations) {
-        // Try to find and remove the item
         const container = player.getComponent("inventory")?.container;
         if (container) {
             for (let i = 0; i < container.size; i++) {
                 const item = container.getItem(i);
-                if (item && item.typeId === `minecraft:${v.item}`) {
-                    // Check if this item has the same violations
-                    const itemViolations = validateItemEnchantments(item);
-                    if (itemViolations.length > 0) {
-                        container.setItem(i, undefined);
-                        break;
-                    }
-                }
+                if (!item) continue;
+                const issues = validateItemEnchantments(item);
+                if (issues.length === 0) continue;
+                container.setItem(i, undefined);
+                removed.push({ slot: `inv:${i}`, item: item.typeId.replace("minecraft:", ""), issues });
             }
         }
-    }
+    } catch (e) {}
+    try {
+        const equippable = player.getComponent("equippable");
+        if (equippable) {
+            for (const slot of ENCHANT_EQUIPMENT_SLOTS) {
+                let item;
+                try { item = equippable.getEquipment(slot); } catch (e) { continue; }
+                if (!item) continue;
+                const issues = validateItemEnchantments(item);
+                if (issues.length === 0) continue;
+                try { equippable.setEquipment(slot, undefined); } catch (e) {}
+                removed.push({ slot: slot.toLowerCase(), item: item.typeId.replace("minecraft:", ""), issues });
+            }
+        }
+    } catch (e) {}
+    return removed;
+}
 
+function summarizeEnchantViolations(removed) {
+    return removed.map(v => `§c${v.slot}§f(${v.item}): ${v.issues.join(", ")}`).join("; ");
+}
+
+function scanPlayerEnchantments(player) {
+    if (!getEnchantmentScanSetting()) return;
+    if (player.hasTag("admin")) return;
+    if (enchantJoinGrace.has(player.name)) return;
+    const removed = purgeImpossibleEnchantments(player);
+    if (removed.length === 0) return;
+    const summary = summarizeEnchantViolations(removed);
+    broadcastAlert(`§e${player.name} §fhad item(s) with impossible enchantments removed: ${summary}`);
+    recordDupeHistory(player.name, `Impossible Enchantments: ${summary}`, player.dimension.id);
     try { player.playSound("note.bass", { pitch: 0.5, volume: 1 }); } catch (e) {}
+    recordDupeAttempt(player); // last: this may ban/kick, and the sweep is done
 }
 
 // Periodic enchantment scan
@@ -2032,14 +2038,28 @@ system.runInterval(() => {
     }
 }, 60); // Every 3 seconds (60 ticks)
 
-// Also scan on join (after grace period)
+// On join, silently remove impossibly-enchanted items left over from a previous
+// session. Like the illegal-item join purge, this is deliberately NOT counted as
+// an offense, otherwise a leftover item would re-ban the player the instant their
+// ban expired (a ban loop). Admins are still notified; anything obtained after
+// joining is punished normally by the live scan.
 world.afterEvents.playerSpawn.subscribe((event) => {
     if (!event.initialSpawn) return;
     if (!getEnchantmentScanSetting()) return;
     const player = event.player;
     if (player.hasTag("admin")) return;
+    const name = player.name;
+    enchantJoinGrace.add(name);
     system.runTimeout(() => {
-        try { scanPlayerEnchantments(player); } catch (e) {}
+        try {
+            if (player.isValid) {
+                const removed = purgeImpossibleEnchantments(player);
+                if (removed.length) {
+                    notifyAdmins(`§e${name}§f joined with impossibly-enchanted item(s) — removed, no ban: ${summarizeEnchantViolations(removed)}§f.`);
+                }
+            }
+        } catch (e) {}
+        enchantJoinGrace.delete(name);
     }, 100); // 5 seconds after join
 });
 
